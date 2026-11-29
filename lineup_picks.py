@@ -22,7 +22,9 @@ Method, per player and stat:
      conceded for the shooting stats), shrunk toward 1.0 and clamped so one
      odd game can't swing it.
   4. Expected count lambda = rate x minutes x factor, and
-     P(at least one) = 1 - exp(-lambda) (Poisson).
+     P(at least one) = 1 - exp(-lambda) (Poisson) - also P(2+) and P(3+)
+     from the same Poisson, shown alongside on the dashboard. Ranking is by
+     P(1+), which orders players the same as lambda does.
 
 Used by generate_dashboard.py when it builds the Fixtures view.
 """
@@ -103,6 +105,16 @@ def match_player(espn_name, candidates):
 # ---------------------------------------------------------------------------
 # Rates
 # ---------------------------------------------------------------------------
+
+def at_least(lam, n):
+    """[P(>=1), P(>=2), ... P(>=n)] for a Poisson count with mean lam."""
+    out, below, term = [], 0.0, math.exp(-lam)  # term = P(exactly k), starting at k=0
+    for k in range(n):
+        below += term
+        out.append(round(max(0.0, 1 - below), 3))
+        term *= lam / (k + 1)
+    return out
+
 
 def position_group(pos):
     """FBref ('CB', 'FW,MF'...) or ESPN ('G', 'CD-L', 'AM'...) position -> GK/DF/MF/FW."""
@@ -207,6 +219,7 @@ class LeagueModel:
                 ranked.append({
                     "player_name": p["player_name"],
                     "prob": round(1 - math.exp(-lam), 3),
+                    "probs": at_least(lam, 3),
                     "has_data": pid in self.players.index,
                 })
             ranked.sort(key=lambda r: r["prob"], reverse=True)

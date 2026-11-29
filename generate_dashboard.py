@@ -1109,7 +1109,14 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
     .lineup-team h3 {{ font-size: 14px; margin: 0 0 10px; color: var(--accent); }}
     .picks-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
     .pick-box {{ border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; min-width: 0; }}
-    .pick-title {{ font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }}
+    .pick-title {{
+        font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px;
+        display: flex; justify-content: space-between; gap: 8px;
+    }}
+    .pick-cols {{ display: flex; gap: 6px; flex: none; }}
+    .pick-cols > span {{ width: 34px; text-align: right; }}
+    .pick-name {{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+    .pick-prob-more {{ color: var(--text-dim); font-variant-numeric: tabular-nums; }}
     .pick-box ol {{ margin: 0; padding-left: 18px; font-size: 13px; }}
     .pick-box li {{ margin: 3px 0; }}
     .pick-row {{ display: flex; justify-content: space-between; gap: 8px; }}
@@ -1535,10 +1542,11 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         const side = (team, s) => {{
             const boxes = Object.entries(PICK_LABELS).map(([key, label]) => `
                 <div class="pick-box">
-                    <div class="pick-title">${{label}}</div>
+                    <div class="pick-title"><span>${{label}}</span><span class="pick-cols"><span>1+</span><span>2+</span><span>3+</span></span></div>
                     <ol>${{(s.picks[key] || []).map(p => `
-                        <li><span class="pick-row"><span>${{p.player_name}}${{p.has_data ? '' : ' *'}}</span>
-                        <span class="pick-prob">${{Math.round(p.prob * 100)}}%</span></span></li>`).join('')}}
+                        <li><span class="pick-row"><span class="pick-name">${{p.player_name}}${{p.has_data ? '' : ' *'}}</span>
+                        <span class="pick-cols">${{(p.probs || [p.prob]).map((v, i) =>
+                            `<span class="${{i === 0 ? 'pick-prob' : 'pick-prob-more'}}">${{Math.round(v * 100)}}%</span>`).join('')}}</span></span></li>`).join('')}}
                     </ol>
                 </div>`).join('');
             const xi = s.starters.map(p => `${{p.player_name}}${{p.has_data ? '' : ' *'}}`).join(', ');
@@ -1553,7 +1561,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         return `
             <div class="lineup-panel">
                 <div class="lineup-head">Confirmed lineups</div>
-                <div class="window-note">Chance of at least one in the match, from each starter's per-90 rate this season,
+                <div class="window-note">Chance of 1 or more, 2 or more and 3 or more in the match, from each starter's per-90 rate this season,
                     his usual minutes as a starter and how much the opponent gives up.
                     * = no stats this season, so his position's league average is used.</div>
                 <div class="lineup-cols">
