@@ -19,8 +19,15 @@ export PYTHONIOENCODING=utf-8
 exec 9>/tmp/player-stats-hub-publish.lock
 flock 9
 
-git checkout -- dashboard.html 2>/dev/null   # the last build is about to be replaced anyway
-git pull --ff-only -q || echo "WARNING: git pull failed - building with the code already here"
+# Match GitHub exactly before building. Nothing here is edited by hand, and a
+# commit left behind by a failed push gets rebuilt below anyway - a plain
+# pull would refuse to run once that happens. Untracked files (the .db files,
+# .venv, logs) aren't touched by the reset.
+if git fetch -q origin; then
+    git reset -q --hard origin/master
+else
+    echo "WARNING: git fetch failed - building with the code already here"
+fi
 
 .venv/bin/python generate_dashboard.py | grep -v "Building squads"
 

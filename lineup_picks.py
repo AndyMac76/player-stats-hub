@@ -93,6 +93,10 @@ def match_player(espn_name, candidates):
     by_initial = [c for c in by_last if norm_text(c[1])[0][:1] == words[0][:1]]
     if len(by_initial) == 1:
         return by_initial[0]
+    # Players FBref knows by one name ("Alisson" for ESPN's "Alisson Becker")
+    by_mononym = [c for c in candidates if len(norm_text(c[1])) == 1 and norm_text(c[1])[0] in words]
+    if len(by_mononym) == 1:
+        return by_mononym[0]
     return None
 
 
