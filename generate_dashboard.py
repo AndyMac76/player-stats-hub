@@ -55,6 +55,7 @@ Usage:
 
 import json
 import sqlite3
+from datetime import date, timedelta
 
 import pandas as pd
 
@@ -790,9 +791,84 @@ def build_announced_lineup(conn, league, details, model):
             "starters": [{"player_name": s["player_name"], "position": s["position"],
                           "has_data": bool(s["player_id"])} for s in starters],
             "subs": subs,
-            "picks": model.picks(starters, opponent),
+            "picks": frozen_picks(conn, league, details, team) or model.picks(starters, opponent),
         }
     return lineup
+
+
+def frozen_picks(conn, league, details, team):
+    """The picks saved when the lineup was announced (pull_lineups.py), so
+    the page shows exactly what the Review tab will later check - None if
+    they haven't been frozen yet."""
+    try:
+        rows = conn.execute(
+            "SELECT stat, player_id, player_name, p1, p2, p3 FROM lu.pick_log "
+            "WHERE league = ? AND match_day = ? AND home_team = ? AND team = ? ORDER BY stat, rank",
+            (league, details["match_date"].split(" ")[0], details["home_team"], team),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    picks = {}
+    for stat, pid, name, p1, p2, p3 in rows:
+        picks.setdefault(stat, []).append(
+            {"player_name": name, "prob": p1, "probs": [p1, p2, p3], "has_data": bool(pid)})
+    return picks or None
+
+
+REVIEW_STAT_COLUMNS = {"fouled": "fouls_drawn", "fouls": "fouls", "sot": "shots_on_target", "shots": "shots"}
+
+
+def build_review_payload(conn):
+    """Every frozen pick checked against what the player actually did, once
+    the weekly scrape has the result. Grouped league -> week (Mon-Sun) ->
+    fixture. status: done (actual filled in) / awaiting (result not scraped
+    yet) / dnp (fixture played, but no stats row for him) / no_data (never
+    matched to an FBref player, so can't be checked)."""
+    try:
+        rows = conn.execute(
+            "SELECT league, match_day, home_team, away_team, team, stat, rank, player_id, player_name, p1, p2, p3 "
+            "FROM lu.pick_log ORDER BY match_day, home_team, team != home_team, stat, rank"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+    leagues = {}
+    for league, day, home, away, team, stat, rank, pid, name, p1, p2, p3 in rows:
+        played = conn.execute(
+            "SELECT 1 FROM fixtures WHERE league = ? AND team = ? AND is_played = 1 AND match_date LIKE ?",
+            (league, home, day + "%"),
+        ).fetchone()
+        actual = None
+        if not played:
+            status = "awaiting"
+        elif not pid:
+            status = "no_data"
+        else:
+            hit = conn.execute(
+                f"SELECT {REVIEW_STAT_COLUMNS[stat]} FROM player_match_stats "
+                "WHERE league = ? AND player_id = ? AND match_date LIKE ?",
+                (league, pid, day + "%"),
+            ).fetchone()
+            status, actual = ("dnp", None) if hit is None else ("done", int(hit[0] or 0))
+
+        d = date.fromisoformat(day)
+        week_start = (d - timedelta(days=d.weekday())).isoformat()
+        fixture = (leagues.setdefault(league, {})
+                          .setdefault(week_start, {})
+                          .setdefault((day, home, away), []))
+        fixture.append({"team": team, "stat": stat, "rank": rank, "player_name": name,
+                        "probs": [p1, p2, p3], "actual": actual, "status": status})
+
+    return [
+        {"league": league, "weeks": [
+            {"week_start": wk, "fixtures": [
+                {"match_day": day, "home_team": home, "away_team": away, "picks": picks}
+                for (day, home, away), picks in sorted(fixtures.items())
+            ]}
+            for wk, fixtures in sorted(weeks.items(), reverse=True)
+        ]}
+        for league, weeks in leagues.items()
+    ]
 
 
 def build_fixtures_payload(conn, league):
@@ -858,16 +934,17 @@ def load_all_data():
         if payload:
             fixture_payloads.append(payload)
 
+    review_payloads = build_review_payload(conn)
     conn.close()
 
-    return players, team_rows, fixture_payloads, league_table_rows
+    return players, team_rows, fixture_payloads, league_table_rows, review_payloads
 
 
 # ---------------------------------------------------------------------------
 # HTML generation
 # ---------------------------------------------------------------------------
 
-def generate_html(players, team_rows, fixture_payloads, league_table_rows):
+def generate_html(players, team_rows, fixture_payloads, league_table_rows, review_payloads):
     player_leagues = {p["league"] for p in players}
     fixture_leagues = {fp["league"] for fp in fixture_payloads}
     present = player_leagues | fixture_leagues
@@ -879,6 +956,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
     teams_json = json.dumps(team_rows)
     fixtures_json = json.dumps(fixture_payloads)
     league_table_json = json.dumps(league_table_rows)
+    review_json = json.dumps(review_payloads)
     leagues_json = json.dumps(leagues)
     default_league_json = json.dumps(default_league)
     default_view_json = json.dumps(default_view)
@@ -1117,6 +1195,22 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
     .pick-cols > span {{ width: 34px; text-align: right; }}
     .pick-name {{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
     .pick-prob-more {{ color: var(--text-dim); font-variant-numeric: tabular-nums; }}
+    #reviewView {{ display: none; max-width: 1200px; }}
+    .rv-week {{ margin-bottom: 30px; }}
+    .rv-week-head {{ font-size: 15px; margin: 0 0 8px; }}
+    .review-sum {{ width: auto; margin-bottom: 8px; }}
+    .review-sum td, .review-sum th {{ padding: 6px 16px 6px 0; }}
+    .rv-good {{ color: var(--green); font-weight: 600; }}
+    .rv-bad {{ color: var(--red); font-weight: 600; }}
+    .rv-week details summary {{ cursor: pointer; color: var(--accent); font-size: 13px; margin: 6px 0 10px; }}
+    .rv-fixture {{ margin: 10px 0 22px; }}
+    .rv-fixture h4 {{ font-size: 14px; margin: 0 0 8px; }}
+    .rv-team {{ font-size: 13px; margin: 0 0 8px; color: var(--accent); }}
+    .rv-actual {{ font-weight: 600; text-align: right; }}
+    .rb {{ border-radius: 4px; font-size: 11px; font-variant-numeric: tabular-nums; padding: 1px 0; }}
+    .rb-hit {{ background: rgba(63, 191, 95, .18); color: var(--green); }}
+    .rb-miss {{ background: rgba(217, 92, 92, .15); color: var(--red); }}
+    .rb-na {{ color: var(--muted); }}
     .pick-box ol {{ margin: 0; padding-left: 18px; font-size: 13px; }}
     .pick-box li {{ margin: 3px 0; }}
     .pick-row {{ display: flex; justify-content: space-between; gap: 8px; }}
@@ -1223,6 +1317,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         <button class="toggle-btn" data-view="players">Players</button>
         <button class="toggle-btn" data-view="teams">Teams</button>
         <button class="toggle-btn" data-view="table">Table</button>
+        <button class="toggle-btn" data-view="review">Review</button>
     </div>
     <div class="toggle-group" id="statModeToggle">
         <button class="toggle-btn active" data-mode="rolling">Last {FORM_WINDOW} Matches</button>
@@ -1279,6 +1374,8 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
 </table>
 </div>
 
+<div id="reviewView"></div>
+
 </div>
 
 <script>
@@ -1286,6 +1383,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
     const teamRows = {teams_json};
     const fixturesData = {fixtures_json};
     const leagueTableData = {league_table_json};
+    const reviewData = {review_json};
     const leagues = {leagues_json};
 
     let currentLeague = null;
@@ -1356,6 +1454,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         document.getElementById('playerView').style.display = view === 'players' ? 'block' : 'none';
         document.getElementById('teamView').style.display = view === 'teams' ? 'block' : 'none';
         document.getElementById('leagueTableView').style.display = view === 'table' ? 'block' : 'none';
+        document.getElementById('reviewView').style.display = view === 'review' ? 'block' : 'none';
         document.getElementById('statModeToggle').style.display = view === 'players' ? 'flex' : 'none';
         document.getElementById('teamStatModeToggle').style.display = view === 'teams' ? 'flex' : 'none';
         renderCurrentView();
@@ -1366,6 +1465,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         else if (currentView === 'players') renderTable();
         else if (currentView === 'teams') renderTeamTable();
         else if (currentView === 'table') renderLeagueTable();
+        else if (currentView === 'review') renderReview();
     }}
 
     function renderLeaguePicker() {{
@@ -1434,6 +1534,8 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
             document.getElementById('subhead').textContent = teamText;
         }} else if (currentView === 'table') {{
             document.getElementById('subhead').textContent = `Current-season standings, sorted by points then goal difference. Click a team on the Fixtures/Players/Teams views for more detail.`;
+        }} else if (currentView === 'review') {{
+            document.getElementById('subhead').textContent = `How the lineup picks did. Each pick is saved when the teams are announced, then checked against what the player actually did once the weekly scrape has the result. If the percentages are right, the hits should land close to the expected number.`;
         }} else {{
             document.getElementById('subhead').textContent = `Match result, corners, cards, fouls and shots predictions from a separate modeling project - not derived from the stats data on this page.`;
         }}
@@ -2077,7 +2179,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         if (leagueParam && leagues.includes(leagueParam)) {{
             currentLeague = leagueParam;
         }}
-        if (viewParam && ['fixtures', 'players', 'teams', 'table'].includes(viewParam)) {{
+        if (viewParam && ['fixtures', 'players', 'teams', 'table', 'review'].includes(viewParam)) {{
             currentView = viewParam;
         }}
         if (playerParam) {{
@@ -2091,6 +2193,93 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
             }}
         }}
         return currentLeague !== null;
+    }}
+
+    // ---- Review view ----
+
+    const pct = x => `${{Math.round(x * 100)}}%`;
+
+    // Per stat, per threshold (1+/2+/3+): picks checked, expected hits (sum
+    // of the predicted chances) and actual hits. Only "done" picks count.
+    function summarisePicks(picks) {{
+        const out = {{}};
+        Object.keys(PICK_LABELS).forEach(stat => {{
+            const done = picks.filter(p => p.stat === stat && p.status === 'done');
+            out[stat] = [0, 1, 2].map(i => ({{
+                n: done.length,
+                expected: done.reduce((s, p) => s + p.probs[i], 0),
+                hits: done.filter(p => p.actual >= i + 1).length,
+            }}));
+        }});
+        return out;
+    }}
+
+    function renderSummaryTable(picks) {{
+        const sum = summarisePicks(picks);
+        if (!Object.values(sum).some(s => s[0].n)) return '';
+        const cell = c => {{
+            if (!c.n) return '<td class="muted">-</td>';
+            const ahead = c.hits >= c.expected;
+            return `<td><span class="${{ahead ? 'rv-good' : 'rv-bad'}}">${{c.hits}}/${{c.n}} (${{pct(c.hits / c.n)}})</span>
+                    <span class="stat-avg">expected ${{c.expected.toFixed(1)}} (${{pct(c.expected / c.n)}})</span></td>`;
+        }};
+        const rows = Object.entries(PICK_LABELS).map(([stat, label]) =>
+            `<tr><td>${{label}}</td>${{sum[stat].map(cell).join('')}}</tr>`).join('');
+        return `<table class="review-sum"><thead><tr><th class="no-sort">Pick</th><th class="no-sort">1+</th>
+                <th class="no-sort">2+</th><th class="no-sort">3+</th></tr></thead><tbody>${{rows}}</tbody></table>`;
+    }}
+
+    function renderReviewFixture(fx) {{
+        const teams = [fx.home_team, fx.away_team];
+        if (fx.picks.every(p => p.status === 'awaiting')) {{
+            return `<div class="rv-fixture"><h4>${{fx.home_team}} v ${{fx.away_team}} <span class="muted">· ${{formatDate(fx.match_day)}}</span></h4>
+                    <p class="muted">Awaiting results - checked after the weekly scrape.</p></div>`;
+        }}
+        const side = team => Object.entries(PICK_LABELS).map(([stat, label]) => {{
+            const rows = fx.picks.filter(p => p.team === team && p.stat === stat).map(p => {{
+                const outcome = p.status === 'done' ? `<span class="rv-actual">${{p.actual}}</span>`
+                    : `<span class="muted">${{{{dnp: "didn't play", no_data: 'no stats', awaiting: 'awaiting'}}[p.status]}}</span>`;
+                const badges = p.probs.map((v, i) => {{
+                    const cls = p.status !== 'done' ? 'rb-na' : (p.actual >= i + 1 ? 'rb-hit' : 'rb-miss');
+                    return `<span class="rb ${{cls}}" title="${{i + 1}}+ predicted ${{pct(v)}}">${{pct(v)}}</span>`;
+                }}).join('');
+                return `<li><span class="pick-row"><span class="pick-name" title="${{p.player_name}}">${{p.player_name}}</span>
+                        <span class="pick-cols">${{outcome}}${{badges}}</span></span></li>`;
+            }}).join('');
+            return `<div class="pick-box"><div class="pick-title"><span>${{label}}</span>
+                    <span class="pick-cols"><span>Actual</span><span>1+</span><span>2+</span><span>3+</span></span></div>
+                    <ol>${{rows}}</ol></div>`;
+        }}).join('');
+        return `<div class="rv-fixture"><h4>${{fx.home_team}} v ${{fx.away_team}} <span class="muted">· ${{formatDate(fx.match_day)}}</span></h4>
+                <div class="lineup-cols">${{teams.map(t => `<div><h3 class="rv-team">${{t}}</h3><div class="picks-grid">${{side(t)}}</div></div>`).join('')}}</div></div>`;
+    }}
+
+    function renderReview() {{
+        renderSubhead();
+        const el = document.getElementById('reviewView');
+        const data = reviewData.find(d => d.league === currentLeague);
+        if (!data || !data.weeks.length) {{
+            el.innerHTML = `<p class="muted">No picks to review yet for this league. Picks are saved when lineups are announced
+                (about an hour before kick-off) and checked here once the weekly scrape has the results.</p>`;
+            return;
+        }}
+        const allPicks = data.weeks.flatMap(w => w.fixtures.flatMap(f => f.picks));
+        const season = renderSummaryTable(allPicks);
+        const weeks = data.weeks.map(w => {{
+            const picks = w.fixtures.flatMap(f => f.picks);
+            const waiting = w.fixtures.filter(f => f.picks.every(p => p.status === 'awaiting')).length;
+            return `<section class="rv-week">
+                <h3 class="rv-week-head">Week of ${{formatDate(w.week_start)}}</h3>
+                ${{waiting ? `<p class="muted">${{waiting}} of ${{w.fixtures.length}} fixture(s) awaiting results.</p>` : ''}}
+                ${{renderSummaryTable(picks)}}
+                <details><summary>Every pick, fixture by fixture</summary>${{w.fixtures.map(renderReviewFixture).join('')}}</details>
+            </section>`;
+        }}).join('');
+        el.innerHTML = `
+            ${{season ? `<section class="rv-week"><h3 class="rv-week-head">Season so far</h3>${{season}}
+                <p class="window-note">Green = at or above the expected number of hits, red = below. Expected = the predicted chances
+                added up, so 10 picks at 70% expect 7 hits.</p></section>` : ''}}
+            ${{weeks}}`;
     }}
 
     // ---- init ----
@@ -2107,6 +2296,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
     document.getElementById('playerView').style.display = currentView === 'players' ? 'block' : 'none';
     document.getElementById('teamView').style.display = currentView === 'teams' ? 'block' : 'none';
     document.getElementById('leagueTableView').style.display = currentView === 'table' ? 'block' : 'none';
+    document.getElementById('reviewView').style.display = currentView === 'review' ? 'block' : 'none';
     document.getElementById('statModeToggle').style.display = currentView === 'players' ? 'flex' : 'none';
     document.getElementById('teamStatModeToggle').style.display = currentView === 'teams' ? 'flex' : 'none';
 
@@ -2124,13 +2314,13 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
 
 
 def main():
-    players, team_rows, fixture_payloads, league_table_rows = load_all_data()
+    players, team_rows, fixture_payloads, league_table_rows, review_payloads = load_all_data()
 
     if not players and not fixture_payloads:
         print("No data found - nothing to build.")
         return
 
-    html = generate_html(players, team_rows, fixture_payloads, league_table_rows)
+    html = generate_html(players, team_rows, fixture_payloads, league_table_rows, review_payloads)
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         f.write(html)
 

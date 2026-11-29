@@ -21,7 +21,10 @@ Usage:
     python pull_lineups.py              # leagues in config with an ESPN code
     python pull_lineups.py --any-time   # ignore the kick-off window (testing)
 
-Exit code 2 = new lineups were saved (the dashboard needs rebuilding),
+Also freezes each new lineup's top-3 picks into pick_log (lineup_picks.py),
+so the dashboard's Review tab can later check them against the real stats.
+
+Exit code 2 = new lineups/picks were saved (the dashboard needs rebuilding),
 0 = nothing new.
 """
 
@@ -33,7 +36,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import config
-from lineup_picks import match_player, team_similarity
+from lineup_picks import freeze_missing_picks, match_player, team_similarity
 
 ESPN_LEAGUES = {"EPL": "eng.1", "CHAMP": "eng.2", "L1": "eng.3", "SPFL": "sco.1", "MLS": "usa.1"}
 ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
@@ -167,9 +170,12 @@ def main():
     for league, cfg in config.LEAGUES.items():
         if cfg.get("active") and league in ESPN_LEAGUES:
             total += pull_league(conn, league, ESPN_LEAGUES[league], args.any_time)
+    # Freeze the top-3 picks for any lineup that doesn't have them yet, for
+    # the dashboard's weekly Review (picks vs what actually happened)
+    frozen = freeze_missing_picks(conn, {lg: cfg["current_season"] for lg, cfg in config.LEAGUES.items()})
     conn.close()
-    print(f"New lineups saved: {total}")
-    sys.exit(2 if total else 0)
+    print(f"New lineups saved: {total}" + (f", picks frozen for {frozen} fixture(s)" if frozen else ""))
+    sys.exit(2 if total or frozen else 0)
 
 
 if __name__ == "__main__":

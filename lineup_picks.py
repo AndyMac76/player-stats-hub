@@ -32,6 +32,7 @@ Used by generate_dashboard.py when it builds the Fixtures view.
 import math
 import re
 import unicodedata
+from datetime import datetime, timezone
 
 import pandas as pd
 
@@ -217,6 +218,7 @@ class LeagueModel:
                 minutes = self.start_minutes.get(pid, DEFAULT_START_MINUTES)
                 lam = rate * minutes * factor
                 ranked.append({
+                    "player_id": pid,
                     "player_name": p["player_name"],
                     "prob": round(1 - math.exp(-lam), 3),
                     "probs": at_least(lam, 3),
@@ -225,3 +227,51 @@ class LeagueModel:
             ranked.sort(key=lambda r: r["prob"], reverse=True)
             out[key] = ranked[:TOP_N]
         return out
+
+
+# ---------------------------------------------------------------------------
+# Frozen picks - saved once, when the lineup is announced, so the weekly
+# review checks exactly what was shown before kick-off (recomputing later
+# would quietly use stats from the game being reviewed).
+# ---------------------------------------------------------------------------
+
+PICK_LOG_SQL = """CREATE TABLE IF NOT EXISTS lu.pick_log (
+    league TEXT, match_day TEXT, home_team TEXT, away_team TEXT, team TEXT,
+    stat TEXT, rank INTEGER, player_id TEXT, player_name TEXT,
+    p1 REAL, p2 REAL, p3 REAL, made_at TEXT,
+    PRIMARY KEY (league, match_day, home_team, team, stat, rank))"""
+
+
+def freeze_missing_picks(conn, seasons):
+    """Compute and save picks for every announced lineup that has none yet.
+    conn has lineups.db attached as `lu`; seasons = {league: current_season}.
+    Returns how many fixtures got picks."""
+    conn.execute(PICK_LOG_SQL)
+    todo = conn.execute(
+        "SELECT DISTINCT league, match_day, home_team, away_team FROM lu.announced_lineups a "
+        "WHERE NOT EXISTS (SELECT 1 FROM lu.pick_log p WHERE p.league = a.league "
+        "AND p.match_day = a.match_day AND p.home_team = a.home_team)"
+    ).fetchall()
+    models = {}
+    made_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for league, day, home, away in todo:
+        if league not in models:
+            models[league] = LeagueModel(conn, league, seasons[league])
+        for is_home, team, opponent in ((1, home, away), (0, away, home)):
+            starters = [
+                {"player_id": pid, "player_name": name, "position": pos}
+                for pid, name, pos in conn.execute(
+                    "SELECT player_id, player_name, position FROM lu.announced_lineups "
+                    "WHERE league = ? AND match_day = ? AND home_team = ? AND is_home = ? AND is_starter = 1",
+                    (league, day, home, is_home),
+                )
+            ]
+            for stat, ranked in models[league].picks(starters, opponent).items():
+                for rank, p in enumerate(ranked, 1):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO lu.pick_log VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (league, day, home, away, team, stat, rank, p["player_id"], p["player_name"],
+                         *p["probs"], made_at),
+                    )
+    conn.commit()
+    return len(todo)
