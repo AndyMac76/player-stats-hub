@@ -3,8 +3,10 @@
 # Daily morning check (Windows Task Scheduler, "PlayerStats Weekly Scrape"
 # task): runs the full scrape - run_weekly_scrape.ps1, which also sends the
 # database to the Pi to publish - only when scrape_due.py says a league's
-# round finished yesterday or earlier and hasn't been scraped yet. Most days
-# it's a few seconds and nothing else happens.
+# round has finished and hasn't been scraped yet (Premier League: FPL marks
+# the gameweek finished and data-checked; other leagues: no games today and
+# unscraped ones from the last few days). Most days it's a few seconds and
+# nothing else happens.
 
 $env:PYTHONIOENCODING = "utf-8"
 
