@@ -93,6 +93,8 @@ GK_STAT_COLUMNS = ["cards_yellow", "saves", "goals_conceded"]
 # identifiers/metadata, not stats worth displaying per player.
 EXCLUDE_FROM_STATS = {
     "player_id", "match_id", "season", "jersey_number", "age", "born",
+    # Penalty stats - still scraped and stored, just not shown for now
+    "penalty_goals", "penalty_attempts", "pk_won", "pk_conceded",
 }
 
 
@@ -1039,12 +1041,14 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         overflow-x: auto;
     }}
     .squad-panel.open {{ display: block; }}
+    /* Home team stacked above away team; each table scrolls sideways on its own
+       so a wide table can never spill under the other one. */
     .squad-columns {{
         display: flex;
-        gap: 24px;
-        flex-wrap: wrap;
+        flex-direction: column;
+        gap: 28px;
     }}
-    .squad-block {{ flex: 1; min-width: 420px; }}
+    .squad-block {{ min-width: 0; overflow-x: auto; }}
     .squad-block h3 {{ font-size: 14px; margin: 0 0 10px; color: var(--accent); }}
     .player-name {{ font-weight: 500; }}
     .player-name button {{
@@ -1059,6 +1063,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
     }}
     .player-name button:hover {{ color: var(--accent); text-decoration: underline; }}
     .games-badge {{ font-size: 11px; color: var(--text-dim); }}
+    .stat-avg {{ font-size: 11px; color: var(--text-dim); }}
     .window-note {{ font-size: 11px; color: var(--text-dim); margin-bottom: 12px; }}
     .spark {{ vertical-align: middle; margin-right: 6px; }}
     .dnp {{ color: var(--red); font-weight: 700; }}
@@ -1404,8 +1409,23 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
             document.getElementById('squadPanel').innerHTML = '';
             return;
         }}
+        // The page is a snapshot from whenever generate_dashboard.py last ran,
+        // so drop anything dated before today (by the viewer's clock) - an
+        // old build would otherwise keep listing games already played.
+        const now = new Date();
+        const todayIso = `${{now.getFullYear()}}-${{String(now.getMonth() + 1).padStart(2, '0')}}-${{String(now.getDate()).padStart(2, '0')}}`;
+        const upcoming = data.fixtures
+            .filter(fx => (fx.match_date || '').split(' ')[0] >= todayIso)
+            .sort((a, b) => (a.match_date || '').localeCompare(b.match_date || '')
+                            || a.home_team.localeCompare(b.home_team));
+        if (!upcoming.length) {{
+            listEl.innerHTML = '<p class="muted">No upcoming fixtures in this build. Run the scrape and then generate_dashboard.py to pick up the next round.</p>';
+            document.getElementById('squadPanel').classList.remove('open');
+            document.getElementById('squadPanel').innerHTML = '';
+            return;
+        }}
         listEl.innerHTML = '';
-        data.fixtures.forEach(fx => {{
+        upcoming.forEach(fx => {{
             const card = document.createElement('div');
             card.className = 'fixture-card' + (fx.match_id === activeMatchId ? ' active' : '');
             card.innerHTML = `
@@ -1421,7 +1441,10 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         const rows = squadPlayers.map(p => {{
             const statCells = statColumns.map(c => {{
                 const v = p.stats[c];
-                return `<td>${{v === undefined || v === null ? '-' : v}}</td>`;
+                if (v === undefined || v === null) return '<td>-</td>';
+                // Per-game average over the team's window (same basis as the total)
+                const avg = p.games_window ? +(v / p.games_window).toFixed(1) : 0;
+                return `<td>${{v}} <span class="stat-avg">(${{avg}})</span></td>`;
             }}).join('');
             return `
                 <tr>
@@ -1462,7 +1485,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         const data = currentFixturesData();
         const fx = data.fixtures.find(f => f.match_id === matchId);
         panelEl.innerHTML = `
-            <div class="window-note">Last ${{data.last_n}} team fixtures - totals, not per-game averages.</div>
+            <div class="window-note">Last ${{data.last_n}} team fixtures - totals, with the per-game average in brackets.</div>
             <div class="squad-columns">
                 ${{renderSquadTable(fx.home_squad, fx.home_team, data.stat_columns)}}
                 ${{renderSquadTable(fx.away_squad, fx.away_team, data.stat_columns)}}
