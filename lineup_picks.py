@@ -59,7 +59,7 @@ _STOP_WORDS = {"fc", "afc", "cf", "sc", "the", "and", "hove", "albion", "hotspur
 # ---------------------------------------------------------------------------
 
 def norm_text(s):
-    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().lower()
+    s = unicodedata.normalize("NFKD", str(s).replace("ß", "ss"))  # ß has no ASCII form: Groß -> gross.encode("ascii", "ignore").decode().lower()
     return re.sub(r"[^a-z ]", " ", s).split()
 
 
