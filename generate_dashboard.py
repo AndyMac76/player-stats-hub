@@ -59,7 +59,8 @@ import sqlite3
 import pandas as pd
 
 import config
-import fbref_scrape_common as common
+import fixture_helpers as common  # not fbref_scrape_common: keeps Chrome/soccerdata out, so this runs on the Pi
+from lineup_picks import LeagueModel
 
 DB_PATH = config.DB_PATH
 OUTPUT_FILE = "dashboard.html"
@@ -763,6 +764,37 @@ def build_squad_payload(conn, league, team, stat_columns):
     return players
 
 
+def build_announced_lineup(conn, league, details, model):
+    """Confirmed XI + top-3 picks for a fixture, if pull_lineups.py has saved
+    its announced lineups; None otherwise (the usual case until ~1h before
+    kick-off)."""
+    try:
+        rows = conn.execute(
+            "SELECT is_home, player_id, player_name, position, is_starter, kickoff_utc "
+            "FROM lu.announced_lineups WHERE league = ? AND home_team = ? AND away_team = ? AND match_day = ? "
+            "ORDER BY is_starter DESC, CAST(jersey AS INTEGER)",
+            (league, details["home_team"], details["away_team"], details["match_date"].split(" ")[0]),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None  # pull_lineups.py has never run, so the table doesn't exist yet
+    if not rows:
+        return None
+
+    lineup = {"kickoff_utc": rows[0][5]}
+    for is_home, side, team, opponent in ((1, "home", details["home_team"], details["away_team"]),
+                                          (0, "away", details["away_team"], details["home_team"])):
+        starters = [{"player_id": pid, "player_name": name, "position": pos}
+                    for h, pid, name, pos, starter, _ in rows if h == is_home and starter]
+        subs = [name for h, _, name, _, starter, _ in rows if h == is_home and not starter]
+        lineup[side] = {
+            "starters": [{"player_name": s["player_name"], "position": s["position"],
+                          "has_data": bool(s["player_id"])} for s in starters],
+            "subs": subs,
+            "picks": model.picks(starters, opponent),
+        }
+    return lineup
+
+
 def build_fixtures_payload(conn, league):
     team_aliases = config.LEAGUES.get(league, {}).get("team_aliases", {})
     conn.create_function("team_matches", 2, lambda a, b: common.names_match(a, b, team_aliases))
@@ -777,6 +809,7 @@ def build_fixtures_payload(conn, league):
         print(f"[{league}] No fixtures found for current gameweek - skipping.")
         return None
 
+    pick_model = LeagueModel(conn, league, config.LEAGUES[league]["current_season"])
     fixtures_payload = []
     for match_id in match_ids:
         details = get_fixture_details(conn, league, match_id)
@@ -787,6 +820,7 @@ def build_fixtures_payload(conn, league):
         print(f"[{league}]   Building squads for {details['home_team']} vs {details['away_team']}...")
         details["home_squad"] = build_squad_payload(conn, league, details["home_team"], stat_columns)
         details["away_squad"] = build_squad_payload(conn, league, details["away_team"], stat_columns)
+        details["lineup"] = build_announced_lineup(conn, league, details, pick_model)
         fixtures_payload.append(details)
 
     return {
@@ -805,6 +839,7 @@ def build_fixtures_payload(conn, league):
 
 def load_all_data():
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("ATTACH DATABASE ? AS lu", (config.LINEUPS_DB_PATH,))  # announced lineups (pull_lineups.py)
 
     match_df = pd.read_sql("SELECT * FROM player_match_stats", conn)
     fixtures_df = pd.read_sql("SELECT * FROM fixtures WHERE is_played = 1", conn)
@@ -1064,6 +1099,23 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
     .player-name button:hover {{ color: var(--accent); text-decoration: underline; }}
     .games-badge {{ font-size: 11px; color: var(--text-dim); }}
     .stat-avg {{ font-size: 11px; color: var(--text-dim); }}
+    .xi-badge {{
+        font-size: 11px; font-weight: 600; color: var(--accent); border: 1px solid var(--accent);
+        border-radius: 999px; padding: 1px 8px; margin-left: 8px; vertical-align: 1px;
+    }}
+    .lineup-panel {{ margin-bottom: 26px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }}
+    .lineup-head {{ font-size: 15px; font-weight: 600; margin-bottom: 4px; }}
+    .lineup-cols {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 24px; }}
+    .lineup-team h3 {{ font-size: 14px; margin: 0 0 10px; color: var(--accent); }}
+    .picks-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
+    .pick-box {{ border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; min-width: 0; }}
+    .pick-title {{ font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }}
+    .pick-box ol {{ margin: 0; padding-left: 18px; font-size: 13px; }}
+    .pick-box li {{ margin: 3px 0; }}
+    .pick-row {{ display: flex; justify-content: space-between; gap: 8px; }}
+    .pick-prob {{ font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; }}
+    .xi {{ font-size: 12px; color: var(--text-dim); margin-top: 10px; line-height: 1.5; }}
+    @media (max-width: 520px) {{ .picks-grid {{ grid-template-columns: minmax(0, 1fr); }} }}
     .window-note {{ font-size: 11px; color: var(--text-dim); margin-bottom: 12px; }}
     .spark {{ vertical-align: middle; margin-right: 6px; }}
     .dnp {{ color: var(--red); font-weight: 700; }}
@@ -1429,7 +1481,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
             const card = document.createElement('div');
             card.className = 'fixture-card' + (fx.match_id === activeMatchId ? ' active' : '');
             card.innerHTML = `
-                <div class="fixture-teams">${{fx.home_team}} vs ${{fx.away_team}}</div>
+                <div class="fixture-teams">${{fx.home_team}} vs ${{fx.away_team}}${{fx.lineup ? ' <span class="xi-badge">XI confirmed</span>' : ''}}</div>
                 <div class="fixture-meta">${{formatDate(fx.match_date)}}<br>${{fx.venue || ''}}</div>
             `;
             card.addEventListener('click', () => toggleFixture(fx.match_id));
@@ -1471,6 +1523,46 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         `;
     }}
 
+    const PICK_LABELS = {{
+        fouled: "Most likely to be fouled",
+        fouls: "Most likely to commit a foul",
+        sot: "Shot on target",
+        shots: "Shot",
+    }};
+
+    function renderLineupPanel(fx) {{
+        if (!fx.lineup) return '';
+        const side = (team, s) => {{
+            const boxes = Object.entries(PICK_LABELS).map(([key, label]) => `
+                <div class="pick-box">
+                    <div class="pick-title">${{label}}</div>
+                    <ol>${{(s.picks[key] || []).map(p => `
+                        <li><span class="pick-row"><span>${{p.player_name}}${{p.has_data ? '' : ' *'}}</span>
+                        <span class="pick-prob">${{Math.round(p.prob * 100)}}%</span></span></li>`).join('')}}
+                    </ol>
+                </div>`).join('');
+            const xi = s.starters.map(p => `${{p.player_name}}${{p.has_data ? '' : ' *'}}`).join(', ');
+            return `
+                <div class="lineup-team">
+                    <h3>${{team}}</h3>
+                    <div class="picks-grid">${{boxes}}</div>
+                    <div class="xi"><strong>XI:</strong> ${{xi}}</div>
+                    ${{s.subs.length ? `<div class="xi"><strong>Subs:</strong> ${{s.subs.join(', ')}}</div>` : ''}}
+                </div>`;
+        }};
+        return `
+            <div class="lineup-panel">
+                <div class="lineup-head">Confirmed lineups</div>
+                <div class="window-note">Chance of at least one in the match, from each starter's per-90 rate this season,
+                    his usual minutes as a starter and how much the opponent gives up.
+                    * = no stats this season, so his position's league average is used.</div>
+                <div class="lineup-cols">
+                    ${{side(fx.home_team, fx.lineup.home)}}
+                    ${{side(fx.away_team, fx.lineup.away)}}
+                </div>
+            </div>`;
+    }}
+
     function toggleFixture(matchId) {{
         const panelEl = document.getElementById('squadPanel');
         if (activeMatchId === matchId) {{
@@ -1485,6 +1577,7 @@ def generate_html(players, team_rows, fixture_payloads, league_table_rows):
         const data = currentFixturesData();
         const fx = data.fixtures.find(f => f.match_id === matchId);
         panelEl.innerHTML = `
+            ${{renderLineupPanel(fx)}}
             <div class="window-note">Last ${{data.last_n}} team fixtures - totals, with the per-game average in brackets.</div>
             <div class="squad-columns">
                 ${{renderSquadTable(fx.home_squad, fx.home_team, data.stat_columns)}}

@@ -29,9 +29,14 @@
 #      step the database stays current but the actual page everyone looks
 #      at (including the desktop shortcuts and the live GitHub Pages copy)
 #      would silently go stale
-#   8. Commits and pushes dashboard.html so the live GitHub Pages copy
-#      (andymac76.github.io/player-stats-hub) stays in sync automatically -
-#      non-fatal if it fails (e.g. no internet), just logged and skipped
+#   8. Sends the fresh player_stats.db (plus ..\fbref_common\fixture_helpers.py)
+#      to the Raspberry Pi and has it rebuild + publish the dashboard
+#      (pi/publish.sh). Since 2026-11-29 the Pi is the ONLY machine that
+#      pushes dashboard.html to GitHub Pages
+#      (andymac76.github.io/player-stats-hub) - it also adds confirmed
+#      lineups and picks on matchdays (pi/matchday.sh, every 15 min via
+#      cron) - so this PC never commits dashboard.html itself. Non-fatal if
+#      it fails (e.g. Pi offline), just logged and skipped.
 #
 # The OLD betting predictions (both the in-house corners/cards/fouls/shots
 # models and The Corner Kick's EPL model) were pulled out of this pipeline
@@ -89,18 +94,17 @@ Write-Output "=== Locking in MLS predictions for the upcoming gameweek ===" | Te
 Write-Output "=== Regenerating dashboard.html ===" | Tee-Object -FilePath $LogFile -Append
 & $PythonExe "generate_dashboard.py" 2>&1 | Tee-Object -FilePath $LogFile -Append
 
-Write-Output "=== Publishing dashboard.html to GitHub Pages ===" | Tee-Object -FilePath $LogFile -Append
-try {
-    git add dashboard.html 2>&1 | Tee-Object -FilePath $LogFile -Append
-    $changes = git diff --cached --quiet; $hasChanges = ($LASTEXITCODE -ne 0)
-    if ($hasChanges) {
-        git commit -m "Auto-update dashboard.html ($Timestamp)" 2>&1 | Tee-Object -FilePath $LogFile -Append
-        git push 2>&1 | Tee-Object -FilePath $LogFile -Append
-    } else {
-        Write-Output "No changes to dashboard.html - nothing to publish." | Tee-Object -FilePath $LogFile -Append
-    }
-} catch {
-    Write-Output "WARNING: publishing to GitHub failed: $_" | Tee-Object -FilePath $LogFile -Append
+Write-Output "=== Sending database to the Pi, which publishes the dashboard ===" | Tee-Object -FilePath $LogFile -Append
+$Pi = "andymac76@andypi.local"
+# Copy to a temporary name, then swap it in with one atomic mv, so a
+# matchday lineup check on the Pi never reads a half-copied database.
+scp -q player_stats.db "${Pi}:player-stats-hub/player_stats.db.incoming" 2>&1 | Tee-Object -FilePath $LogFile -Append
+$dbSent = ($LASTEXITCODE -eq 0)
+scp -q "..\fbref_common\fixture_helpers.py" "${Pi}:fbref_common/fixture_helpers.py" 2>&1 | Tee-Object -FilePath $LogFile -Append
+if ($dbSent) {
+    ssh $Pi "cd ~/player-stats-hub && mv player_stats.db.incoming player_stats.db && bash pi/publish.sh 'Auto-update'" 2>&1 | Tee-Object -FilePath $LogFile -Append
+} else {
+    Write-Output "WARNING: couldn't copy the database to the Pi - live dashboard not updated this week." | Tee-Object -FilePath $LogFile -Append
 }
 
 Write-Output "=== Done: $(Get-Date -Format 'yyyy-MM-dd_HH-mm') ===" | Tee-Object -FilePath $LogFile -Append

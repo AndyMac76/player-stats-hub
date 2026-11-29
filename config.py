@@ -37,6 +37,10 @@ if str(_SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(_SHARED_DIR))
 
 DB_PATH = "player_stats.db"
+# Announced lineups (pull_lineups.py) live in their own file - on the Pi,
+# player_stats.db is replaced wholesale by the weekly copy from the PC, and
+# that mustn't wipe out lineups saved earlier the same day.
+LINEUPS_DB_PATH = "lineups.db"
 
 # FBref's read_player_match_stats only supports these two at match level.
 STAT_TYPES = ["summary", "keepers"]
